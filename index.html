@@ -73,6 +73,11 @@
   .despesa .desc { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .despesa .meta { font-size: .8rem; color: var(--suave); }
   .despesa .valor { font-weight: 600; white-space: nowrap; }
+  .pesquisa { margin-bottom: 8px; }
+  .filtros { display: flex; gap: 8px; margin-bottom: 10px; }
+  .filtros select { flex: 1; min-width: 0; }
+  .total-filtro { display: flex; justify-content: space-between; gap: 10px; padding: 10px 12px; margin-bottom: 6px;
+                  background: #eef2ff; border-radius: 10px; }
   .vazio { color: var(--suave); text-align: center; padding: 18px 0; }
   details summary { cursor: pointer; font-weight: 600; }
   .categoria { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--linha); }
@@ -178,7 +183,17 @@
     </div>
 
     <div class="card">
-      <h2>Despesas do mês</h2>
+      <h2 id="titulo-lista">Despesas do mês</h2>
+      <input id="f-texto" type="search" class="pesquisa" placeholder="🔍 Pesquisar em todas as despesas" aria-label="Pesquisar" autocomplete="off">
+      <div class="filtros">
+        <select id="f-categoria" aria-label="Filtrar por categoria"></select>
+        <select id="f-periodo" class="hidden" aria-label="Período">
+          <option value="sempre">Todos os meses</option>
+          <option value="ano">Este ano</option>
+          <option value="mes">Só este mês</option>
+        </select>
+      </div>
+      <div id="total-filtro" class="total-filtro hidden"><span id="f-contagem"></span><strong id="f-total"></strong></div>
       <ul id="lista-despesas"></ul>
     </div>
 
@@ -189,8 +204,9 @@
         <form id="form-categoria" class="nova-cat">
           <input id="c-nome" maxlength="40" placeholder="Nova categoria" required>
           <input id="c-cor" type="color" value="#4f46e5" aria-label="Cor">
-          <button type="submit">+</button>
+          <button type="submit" id="btn-categoria" aria-label="Adicionar categoria">+</button>
         </form>
+        <button type="button" class="texto hidden" id="btn-cancelar-cat">Cancelar edição</button>
         <div class="msg" id="msg-categoria"></div>
       </details>
     </div>
@@ -241,6 +257,8 @@ function esc(s) {
 function ymd(d) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
+// para comparar textos sem ligar a maiúsculas nem acentos
+function normalizar(s) { return String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim(); }
 function msg(el, texto, tipo = 'erro') { el.textContent = texto; el.className = 'msg ' + tipo; }
 function traduzErro(e) {
   const erros = {
@@ -274,9 +292,14 @@ const db = getFirestore(app);
 // ---------- estado ----------
 let utilizador = null;
 let categorias = [];
-let despesas = [];
+let despesas = [];           // despesas do mês escolhido
+let despesasFiltro = [];     // despesas de todos os meses, para o filtro e a pesquisa
+let fonteFiltro = '';        // o que está em despesasFiltro: id da categoria, 'sem', 'todas' ou '' (nada)
+let aCarregarFiltro = false;
+let pedidoFiltro = 0;        // ignora respostas atrasadas quando se troca de filtro depressa
 let mes = new Date(); mes.setDate(1);
 let editarId = null;
+let editarCatId = null;
 let modoAuth = 'entrar';
 
 const colCategorias = () => collection(db, 'users', utilizador.uid, 'categorias');
@@ -344,6 +367,8 @@ $('btn-sair').onclick = () => signOut(auth);
 onAuthStateChanged(auth, async user => {
   if (!user) {
     utilizador = null; categorias = []; despesas = [];
+    limparFiltro();
+    limparFormCategoria();
     $('form-auth').reset();
     definirModoAuth('entrar');
     mostrar('ecra-auth');
@@ -382,27 +407,70 @@ function renderCategorias() {
     categorias.map(c => `<option value="${c.id}">${esc(c.nome)}</option>`).join('');
   if ([...sel.options].some(o => o.value === atual)) sel.value = atual;
 
+  const filtro = $('f-categoria');
+  const filtroAtual = filtro.value;
+  filtro.innerHTML = '<option value="">Todas as categorias</option>' +
+    categorias.map(c => `<option value="${c.id}">${esc(c.nome)}</option>`).join('') +
+    '<option value="sem">Sem categoria</option>';
+  if ([...filtro.options].some(o => o.value === filtroAtual)) filtro.value = filtroAtual;
+  else limparFiltro();
+
   $('lista-categorias').innerHTML = categorias.map(c => `
     <li class="categoria">
       <span style="width:12px;height:12px;border-radius:50%;background:${esc(c.cor)}"></span>
       <span class="nome">${esc(c.nome)}</span>
+      <button type="button" class="icone" data-editar-cat="${c.id}" aria-label="Editar">✏️</button>
       <button type="button" class="icone" data-apagar-cat="${c.id}" aria-label="Apagar">🗑️</button>
     </li>`).join('') || '<li class="vazio">Sem categorias.</li>';
+}
+
+function limparFormCategoria() {
+  editarCatId = null;
+  $('form-categoria').reset();
+  $('btn-categoria').textContent = '+';
+  $('btn-categoria').setAttribute('aria-label', 'Adicionar categoria');
+  $('btn-cancelar-cat').classList.add('hidden');
+}
+$('btn-cancelar-cat').onclick = () => { limparFormCategoria(); msg($('msg-categoria'), ''); };
+
+function editarCategoria(id) {
+  const cat = categorias.find(c => c.id === id);
+  if (!cat) return;
+  editarCatId = id;
+  $('c-nome').value = cat.nome;
+  $('c-cor').value = cat.cor;
+  $('btn-categoria').textContent = 'Guardar';
+  $('btn-categoria').setAttribute('aria-label', 'Guardar categoria');
+  $('btn-cancelar-cat').classList.remove('hidden');
+  msg($('msg-categoria'), '');
+  $('c-nome').focus();
 }
 
 $('form-categoria').onsubmit = e => {
   e.preventDefault();
   const el = $('msg-categoria');
+  const nome = $('c-nome').value.trim();
+  if (!nome) return msg(el, 'Escreve o nome da categoria.');
+  if (categorias.some(c => c.id !== editarCatId && normalizar(c.nome) === normalizar(nome)))
+    return msg(el, 'Já existe uma categoria com esse nome.');
   comBotao(e.target.querySelector('button'), async () => {
     try {
-      await addDoc(colCategorias(), { nome: $('c-nome').value.trim(), cor: $('c-cor').value, criadoEm: serverTimestamp() });
-      $('c-nome').value = ''; msg(el, '');
+      const aEditar = editarCatId;
+      const dados = { nome, cor: $('c-cor').value };
+      if (aEditar) await updateDoc(doc(colCategorias(), aEditar), dados);
+      else await addDoc(colCategorias(), { ...dados, criadoEm: serverTimestamp() });
+      limparFormCategoria();
+      msg(el, aEditar ? 'Categoria atualizada.' : 'Categoria adicionada.', 'sucesso');
       await carregarCategorias(false);
+      renderDespesas();
+      renderLista();
     } catch (err) { msg(el, traduzErro(err)); }
   });
 };
 
 $('lista-categorias').onclick = async e => {
+  const editar = e.target.closest('[data-editar-cat]')?.dataset.editarCat;
+  if (editar) return editarCategoria(editar);
   const id = e.target.closest('[data-apagar-cat]')?.dataset.apagarCat;
   if (!id) return;
   const cat = categorias.find(c => c.id === id);
@@ -417,6 +485,7 @@ $('lista-categorias').onclick = async e => {
       await batch.commit();
     }
     await deleteDoc(doc(colCategorias(), id));
+    if (editarCatId === id) limparFormCategoria();
     await carregarCategorias(false);
     await carregarDespesas();
   } catch (err) { msg($('msg-categoria'), traduzErro(err)); }
@@ -433,12 +502,70 @@ async function carregarDespesas() {
     const snap = await getDocs(query(colDespesas(),
       where('data', '>=', inicio), where('data', '<=', fim), orderBy('data', 'desc')));
     despesas = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    // dentro do mesmo dia, as mais recentes primeiro
-    despesas.sort((a, b) => b.data.localeCompare(a.data) ||
-      ((b.criadoEm?.toMillis?.() || 0) - (a.criadoEm?.toMillis?.() || 0)));
+    ordenar(despesas);
     renderDespesas();
   } catch (err) { msg($('msg-despesa'), traduzErro(err)); }
+  await carregarFiltro();
 }
+
+// ---------- filtro por categoria ----------
+function ordenar(lista) {
+  // mais recentes primeiro; dentro do mesmo dia, as últimas registadas primeiro
+  return lista.sort((a, b) => b.data.localeCompare(a.data) ||
+    ((b.criadoEm?.toMillis?.() || 0) - (a.criadoEm?.toMillis?.() || 0)));
+}
+
+function limparFiltro() {
+  pedidoFiltro++;
+  despesasFiltro = []; fonteFiltro = ''; aCarregarFiltro = false;
+  $('f-categoria').value = '';
+  $('f-periodo').value = 'sempre';
+  $('f-texto').value = '';
+}
+
+// de onde vêm as despesas a mostrar: uma categoria, todas (pesquisa) ou só o mês ('')
+function fonteAtual() {
+  return $('f-categoria').value || (normalizar($('f-texto').value) ? 'todas' : '');
+}
+
+async function carregarFiltro() {
+  const fonte = fonteAtual();
+  const pedido = ++pedidoFiltro;
+  if (fonte !== fonteFiltro) despesasFiltro = [];
+  fonteFiltro = fonte;
+  aCarregarFiltro = !!fonte;
+  renderLista();
+  if (!fonte) return;
+  try {
+    const snap = await getDocs(fonte === 'todas' ? query(colDespesas())
+      : query(colDespesas(), where('categoriaId', '==', fonte === 'sem' ? null : fonte)));
+    if (pedido !== pedidoFiltro) return;
+    despesasFiltro = ordenar(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    aCarregarFiltro = false;
+    renderLista();
+  } catch (err) {
+    if (pedido !== pedidoFiltro) return;
+    limparFiltro();
+    renderLista();
+    alert(traduzErro(err));
+  }
+}
+
+function despesasVisiveis() {
+  if (!fonteAtual()) return despesas;
+  const periodo = $('f-periodo').value;
+  const prefixo = periodo === 'mes' ? ymd(mes).slice(0, 7) : periodo === 'ano' ? String(mes.getFullYear()) : '';
+  const palavras = normalizar($('f-texto').value).split(/\s+/);
+  return despesasFiltro.filter(d => {
+    const descricao = normalizar(d.descricao);
+    return d.data.startsWith(prefixo) && palavras.every(p => descricao.includes(p));
+  });
+}
+
+// só vai buscar dados quando é preciso; ao escrever mais letras usa os que já tem
+$('f-texto').oninput = () => fonteAtual() === fonteFiltro ? renderLista() : carregarFiltro();
+$('f-categoria').onchange = carregarFiltro;
+$('f-periodo').onchange = () => renderLista();
 
 function renderDespesas() {
   const porId = Object.fromEntries(categorias.map(c => [c.id, c]));
@@ -461,9 +588,25 @@ function renderDespesas() {
       <div class="fundo"><div class="cheio" style="width:${pct}%;background:${esc(c.cor)}"></div></div>
     </div>`;
   }).join('');
+}
 
-  // lista
-  $('lista-despesas').innerHTML = despesas.map(d => {
+function renderLista() {
+  const porId = Object.fromEntries(categorias.map(c => [c.id, c]));
+  const semCat = { nome: 'Sem categoria', cor: '#9ca3af' };
+  const categoria = $('f-categoria').value;
+  const filtro = fonteAtual();
+  const visiveis = despesasVisiveis();
+
+  $('f-periodo').options[1].textContent = `Ano de ${mes.getFullYear()}`;
+  $('f-periodo').options[2].textContent = `Só ${fmtMes.format(mes)}`;
+  $('f-periodo').classList.toggle('hidden', !filtro);
+  $('total-filtro').classList.toggle('hidden', !filtro);
+  $('titulo-lista').textContent = categoria ? `Despesas: ${(porId[categoria] || semCat).nome}`
+    : filtro ? 'Resultados da pesquisa' : 'Despesas do mês';
+  $('f-contagem').textContent = visiveis.length === 1 ? '1 despesa' : `${visiveis.length} despesas`;
+  $('f-total').textContent = eur.format(visiveis.reduce((s, d) => s + Number(d.valor), 0));
+
+  $('lista-despesas').innerHTML = visiveis.map(d => {
     const c = porId[d.categoriaId] || semCat;
     const [a, m, dia] = d.data.split('-');
     return `<li class="despesa">
@@ -476,7 +619,7 @@ function renderDespesas() {
       <button type="button" class="icone" data-editar="${d.id}" aria-label="Editar">✏️</button>
       <button type="button" class="icone" data-apagar="${d.id}" aria-label="Apagar">🗑️</button>
     </li>`;
-  }).join('') || '<li class="vazio">Ainda não há despesas neste mês.</li>';
+  }).join('') || `<li class="vazio">${aCarregarFiltro ? 'A procurar…' : filtro ? 'Não encontrei despesas com estes filtros.' : 'Ainda não há despesas neste mês.'}</li>`;
 }
 
 function limparFormDespesa() {
@@ -520,7 +663,7 @@ $('lista-despesas').onclick = async e => {
   const editar = e.target.closest('[data-editar]')?.dataset.editar;
   const apagar = e.target.closest('[data-apagar]')?.dataset.apagar;
   if (editar) {
-    const d = despesas.find(x => x.id === editar);
+    const d = despesasVisiveis().find(x => x.id === editar);
     if (!d) return;
     editarId = d.id;
     $('d-descricao').value = d.descricao;
@@ -534,7 +677,7 @@ $('lista-despesas').onclick = async e => {
     $('form-despesa').scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
   if (apagar) {
-    const d = despesas.find(x => x.id === apagar);
+    const d = despesasVisiveis().find(x => x.id === apagar);
     if (!confirm(`Apagar "${d?.descricao}"?`)) return;
     try {
       await deleteDoc(doc(colDespesas(), apagar));
